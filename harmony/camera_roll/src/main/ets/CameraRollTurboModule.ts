@@ -23,7 +23,7 @@
  */
 
 import { TurboModule, TurboModuleContext } from '@rnoh/react-native-openharmony/ts';
-import { TM } from '@rnoh/react-native-openharmony/generated/ts';
+import { TM } from './generated/ts';
 import {
   Album,
   PhotoThumbnail,
@@ -43,9 +43,10 @@ import image from '@ohos.multimedia.image';
 import { request } from '@kit.BasicServicesKit';
 import fs from '@ohos.file.fs';
 import { Context } from '@kit.AbilityKit';
-import { fileUri } from '@kit.CoreFileKit';
+import { fileUri,fileIo } from '@kit.CoreFileKit';
 import Logger from './Logger';
 import uri from '@ohos.uri';
+import { deviceInfo } from '@kit.BasicServicesKit';
 
 const ASSET_TYPE_PHOTOS = 'Photos';
 const ASSET_TYPE_VIDEOS = 'Videos';
@@ -55,35 +56,10 @@ const ResourceType = 'internet';
 export class CameraRollTurboModule extends TurboModule implements TM.RNCCameraRoll.Spec {
   private phAccessHelper: photoAccessHelper.PhotoAccessHelper;
   private context: Context = getContext(this);
-  private dialogQueue = [];
-  private isDialogOpen = false;
 
   constructor(ctx: TurboModuleContext) {
     super(ctx);
     this.phAccessHelper = photoAccessHelper.getPhotoAccessHelper(this.ctx.uiAbilityContext);
-  }
-
-  async showDialog() {
-    if(this.isDialogOpen) return;
-    this.isDialogOpen = true
-    const [saveUris, photoCreationConfigs, res] = this.dialogQueue.pop()
-    let result = await this.phAccessHelper.showAssetsCreationDialog(saveUris, photoCreationConfigs);
-    res(result)
-    this.isDialogOpen = false
-    if(this.dialogQueue.length) this.showDialog()
-  }
-  requestToCreateDialog(saveUris, photoCreationConfigs): Promise<string[]> {
-    return new Promise(res => {
-      this.dialogQueue.push([saveUris, photoCreationConfigs, res])
-      this.showDialog()
-    })
-  }
-
-  getAssetsPermissionResult(saveUris, photoCreationConfigs): Promise<string[]> {
-    return new Promise(async(res) => {
-      let result = await this.requestToCreateDialog(saveUris, photoCreationConfigs);
-      res(result)
-    })
   }
 
   private getUriOnSandboxPath(uriStr: string): string {
@@ -113,71 +89,90 @@ export class CameraRollTurboModule extends TurboModule implements TM.RNCCameraRo
     return uriStr;
   }
 
-  async saveToDevice(saveUri: string, options: SaveToCameraRollOptions,
+    async saveToDevice(saveUri: string, options: SaveToCameraRollOptions,
     resourceType: string): Promise<PhotoIdentifier> {
-    let photoCreationConfigs: Array<photoAccessHelper.PhotoCreationConfig> = [
-      {
-        title: saveUri.substring(saveUri.lastIndexOf('/') + 1, saveUri.lastIndexOf('.')),
-        fileNameExtension: saveUri.substring(saveUri.lastIndexOf('.') + 1),
-        photoType: options.type === SaveToCameraRollOptionsTypeMenu.photo ? photoAccessHelper.PhotoType.IMAGE :
-          photoAccessHelper.PhotoType.VIDEO,
-        subtype: photoAccessHelper.PhotoSubtype.DEFAULT
-      }
-    ];
+    let title = saveUri.substring(saveUri.lastIndexOf('/') + 1, saveUri.lastIndexOf('.'));
+    let fileNameExtension = saveUri.substring(saveUri.lastIndexOf('.') + 1);
+    let photoType = options.type === SaveToCameraRollOptionsTypeMenu.photo ? photoAccessHelper.PhotoType.IMAGE :
+      photoAccessHelper.PhotoType.VIDEO;
+
     let _saveUri = saveUri;
     _saveUri = this.getUriOnSandboxPath(saveUri);
     if (!_saveUri.startsWith('file://')) {
       _saveUri = fileUri.getUriFromPath(_saveUri);
     }
-
-    // let saveUris: string[] =
-    //   await this.phAccessHelper.showAssetsCreationDialog([_saveUri], photoCreationConfigs);
-
-    let saveUris =  await this.getAssetsPermissionResult([_saveUri], photoCreationConfigs)
-    if (saveUris.length) {
-      try{
-        let file = fs.openSync(_saveUri, fs.OpenMode.READ_ONLY);
-        let stat = fs.statSync(file.fd);
-        let buffer = new ArrayBuffer(stat.size);
-        fs.readSync(file.fd, buffer);
-        let media_file = fs.openSync(saveUris[0], fs.OpenMode.WRITE_ONLY);
-        fs.writeSync(media_file.fd, buffer);
-        fs.closeSync(file);
-        if (resourceType) {
-          fs.unlinkSync(saveUri);
+    let destUri:string
+    if (deviceInfo.sdkApiVersion >= 23) {
+      let config: photoAccessHelper.CreationSetting = { title, fileNameExtension, photoType };
+      destUri = await this.phAccessHelper.showSingleAssetCreationDialogEx(_saveUri, config, true);
+    } else {
+      let photoCreationConfigs: Array<photoAccessHelper.PhotoCreationConfig> = [{ title, fileNameExtension, photoType, subtype: photoAccessHelper.PhotoSubtype.DEFAULT }];
+      let destUris =  await this.phAccessHelper.showAssetsCreationDialog([_saveUri], photoCreationConfigs);
+      destUri = destUris[0]
+    }
+    if (destUri) {
+      let size = 0;
+      try {
+        await this.readWriteFile(_saveUri, destUri)
+        let stat = fs.statSync(destUri);
+        size = stat.size;
+        if (resourceType && size > 0) {
+          fs.unlinkSync(_saveUri)
         }
-        fs.closeSync(media_file);
-        let result: PhotoIdentifier = {
-          node: {
-            id: '',
-            type: options.type ?? '',
-            subTypes: 'PhotoPanorama',
-            sourceType: 'UserLibrary',
-            group_name: [],
-            image: {
-              filename: photoCreationConfigs[0].title ?? null,
-              filepath: null,
-              extension: photoCreationConfigs[0].fileNameExtension ?? null,
-              uri: saveUris[0],
-              height: 0,
-              width: 0,
-              fileSize: stat.size,
-              playableDuration: 0,
-              orientation: null
-            },
-            timestamp: 0,
-            modificationTimestamp: 0,
-            location: null
-          }
-        };
-        return result;
-      }catch(e){
-        Logger.error(`saveToDevice error: ${e}`);
-
+      } catch (err) {
+        Logger.error("saveToDevice", `err: ${JSON.stringify(err)} `);
       }
+      let result: PhotoIdentifier = {
+        node: {
+          id: '',
+          type: options.type ?? '',
+          subTypes: 'PhotoPanorama',
+          sourceType: 'UserLibrary',
+          group_name: [],
+          image: {
+            filename:title ?? null,
+            filepath: null,
+            extension: fileNameExtension ?? null,
+            uri: destUri,
+            height: 0,
+            width: 0,
+            fileSize: size,
+            playableDuration: 0,
+            orientation: null
+          },
+          timestamp: 0,
+          modificationTimestamp: 0,
+          location: null
+        }
+      };
+      return result;
     } else {
       if (resourceType) {
-        fs.unlinkSync(saveUri);
+          fs.unlinkSync(saveUri);
+      }
+    }
+  }
+
+  private async readWriteFile(srcUri: string, dstUri: string): Promise<void> {
+    // 打开文件
+    let srcFile: fs.File | null = null;
+    let destFile: fs.File | null = null;
+
+    try {
+      srcFile = fs.openSync(srcUri, fs.OpenMode.READ_ONLY);
+      // file://media/Photo/1057/IMG_1776236597_792/5442d69d916d4bcf9ee740d595a164fb.jpg
+      destFile = fs.openSync(dstUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+      // 读取源文件内容并写入至目的文件
+      await fileIo.copyFile(srcFile.fd, destFile.fd);
+    } catch (e) {
+      Logger.error("saveToDevice", `readWriteFile fail: ${JSON.stringify(e)}`);
+    } finally {
+      // 关闭文件
+      if (srcFile !== null) {
+        fs.closeSync(srcFile);
+      }
+      if (destFile !== null) {
+        fs.closeSync(destFile);
       }
     }
   }
@@ -426,10 +421,24 @@ export class CameraRollTurboModule extends TurboModule implements TM.RNCCameraRo
     })
   }
 
-  DownloadResources(saveUri): Promise<string> {
+ DownloadResources(saveUri): Promise<string> {
     return new Promise<string>(async (resolve, reject) => {
       try {
-        let downloadTask: request.DownloadTask = await request.downloadFile(this.context, { url: saveUri });
+        const encodedUrl = encodeURI(saveUri);
+        const uriObj = new uri.URI(encodedUrl);
+        const rawFileName = uriObj.path.substring(uriObj.path.lastIndexOf('/') + 1);
+        const fileName = rawFileName.length ? rawFileName : `download_${this.getNowTime()}`;
+        const filePath = `${this.context.filesDir}/${fileName}`;
+
+        // 删除旧文件
+        try {
+          fs.unlinkSync(filePath);
+        } catch (e) {
+        }
+        let downloadTask = await request.downloadFile(this.context, {
+          url: saveUri,
+          filePath
+        });
         downloadTask.on('complete', async () => {
           try {
             let downloadInfo: request.DownloadInfo = await downloadTask.getTaskInfo();
